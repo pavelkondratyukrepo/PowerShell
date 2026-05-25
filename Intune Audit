@@ -1,0 +1,902 @@
+<#
+.SYNOPSIS
+    Comprehensive Intune Tenant Audit & Bad Practice Detection
+    Designed for Windows Sandbox (copy-paste ready)
+
+.DESCRIPTION
+    Self-bootstrapping script that installs all prerequisites, crawls an entire
+    Intune tenant via Microsoft Graph, documents all policies/apps/configs/assignments,
+    and flags bad practices. Outputs JSON, Excel, and Markdown/Word.
+
+    Tested against Microsoft Graph PowerShell SDK v2.35.x (April 2026).
+    Requires PowerShell 7.0+ (uses ?? null coalescing operator).
+    Attempts WAM auth first, falls back to device code if WAM fails (Sandbox, RDP, etc).
+
+.NOTES
+    Version: 2.2
+    Date:    2026-04-07
+
+    PowerShell 7.0+ REQUIRED (null coalescing ?? operator, Graph SDK stability).
+    If running in Windows Sandbox, the script will install PS7 and relaunch automatically.
+#>
+
+[CmdletBinding()]
+param(
+    [string]$OutputPath = "C:\IntuneAudit\$(Get-Date -Format 'yyyyMMdd-HHmm')",
+    [int]$StaleDaysThreshold = 180,
+    [switch]$SkipExcelOutput,
+    [switch]$SkipWordOutput
+)
+
+$ErrorActionPreference = "Continue"
+
+# ============================================================================
+# PS 7 CHECK + AUTO-INSTALL (Sandbox ships with 5.1 only)
+# ============================================================================
+
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Host "================================================" -ForegroundColor Red
+    Write-Host "  PowerShell 7.0+ REQUIRED (current: $($PSVersionTable.PSVersion))" -ForegroundColor Red
+    Write-Host "  The Graph SDK v2.35+ is most stable on PS 7." -ForegroundColor Red
+    Write-Host "  This script uses ?? operators (PS 7+ only)." -ForegroundColor Red
+    Write-Host "================================================" -ForegroundColor Red
+    Write-Host ""
+
+    # Check if pwsh already installed but we launched from PS 5.1
+    $pwshPath = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($pwshPath) {
+        Write-Host "  PS 7 found at $($pwshPath.Source). Relaunching..." -ForegroundColor Cyan
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @PSBoundParameters
+        return
+    }
+
+    Write-Host "  PS 7 not found. Installing now (this takes 1-2 minutes)..." -ForegroundColor Yellow
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+    try {
+        # Use the official Microsoft install script
+        $installScript = "$env:TEMP\install-powershell.ps1"
+        Invoke-WebRequest -Uri "https://aka.ms/install-powershell.ps1" -OutFile $installScript -UseBasicParsing
+        & $installScript -UseMSI -Quiet
+        Write-Host "  PS 7 installed. Relaunching script in pwsh..." -ForegroundColor Green
+        Start-Sleep -Seconds 2
+
+        # Refresh PATH and relaunch
+        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @PSBoundParameters
+        return
+    } catch {
+        Write-Error "Failed to install PS 7: $_"
+        Write-Host "  Manual install: https://aka.ms/powershell-release?tag=stable" -ForegroundColor Yellow
+        Write-Host "  Then rerun this script from pwsh." -ForegroundColor Yellow
+        return
+    }
+}
+
+# ============================================================================
+# PROGRESS HELPER
+# ============================================================================
+
+$script:TotalSteps   = 15
+$script:CurrentStep  = 0
+
+function Step {
+    param([string]$Name)
+    $script:CurrentStep++
+    $pct = [math]::Round(($script:CurrentStep / $script:TotalSteps) * 100)
+    Write-Progress -Activity "Intune Tenant Audit" -Status "[$script:CurrentStep/$script:TotalSteps] $Name" -PercentComplete $pct
+    Write-Host "`n[$script:CurrentStep/$script:TotalSteps] $Name" -ForegroundColor Yellow
+}
+
+function SubStep {
+    param([string]$Status, [int]$Current, [int]$Total)
+    if ($Total -gt 0) {
+        $pct = [math]::Round(($Current / $Total) * 100)
+        Write-Progress -Activity "Intune Tenant Audit" -Status $Status -CurrentOperation "$Current of $Total" -PercentComplete $pct -Id 1
+    }
+}
+
+function SubStepDone {
+    Write-Progress -Activity " " -Id 1 -Completed
+}
+
+# ============================================================================
+# STEP 1: BOOTSTRAP (Sandbox-safe)
+# ============================================================================
+
+Step "Bootstrapping environment for Windows Sandbox"
+
+# Force TLS 1.2 (Sandbox default may be lower)
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# Create output directory
+if (-not (Test-Path $OutputPath)) {
+    New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
+}
+
+Start-Transcript -Path "$OutputPath\AuditLog.txt" -Force
+
+Write-Host "  Setting TLS 1.2..." -ForegroundColor DarkGray
+
+# NuGet provider (required for Install-Module in fresh Sandbox)
+Write-Host "  Checking NuGet provider..." -ForegroundColor DarkGray
+if (-not (Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue)) {
+    Write-Host "  Installing NuGet provider..." -ForegroundColor DarkGray
+    Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+}
+
+# Trust PSGallery
+Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue
+
+# Required modules (specific sub-modules, NOT the full Microsoft.Graph meta-package)
+$requiredModules = @(
+    "Microsoft.Graph.Authentication",
+    "Microsoft.Graph.DeviceManagement",
+    "Microsoft.Graph.DeviceManagement.Administration",
+    "Microsoft.Graph.DeviceManagement.Enrollment",
+    "Microsoft.Graph.Devices.CorporateManagement",
+    "Microsoft.Graph.Groups",
+    "ImportExcel"
+)
+
+$modTotal = $requiredModules.Count
+$modCurrent = 0
+foreach ($mod in $requiredModules) {
+    $modCurrent++
+    SubStep -Status "Installing modules" -Current $modCurrent -Total $modTotal
+    if (-not (Get-Module -ListAvailable -Name $mod)) {
+        Write-Host "  Installing $mod..." -ForegroundColor DarkGray
+        try {
+            Install-Module -Name $mod -Scope CurrentUser -Force -AllowClobber -SkipPublisherCheck -ErrorAction Stop
+        } catch {
+            Write-Warning "  Failed to install $mod : $_"
+            Write-Warning "  Try manually: Install-Module $mod -Scope CurrentUser -Force"
+        }
+    } else {
+        Write-Host "  $mod OK" -ForegroundColor DarkGray
+    }
+}
+SubStepDone
+
+foreach ($mod in $requiredModules) {
+    Import-Module $mod -ErrorAction SilentlyContinue
+}
+
+Write-Host "  Bootstrap complete." -ForegroundColor Green
+
+# ============================================================================
+# STEP 2: CONNECT TO GRAPH (WAM first, device code fallback)
+# ============================================================================
+
+Step "Connecting to Microsoft Graph"
+
+$scopes = @(
+    "DeviceManagementConfiguration.Read.All",
+    "DeviceManagementApps.Read.All",
+    "DeviceManagementManagedDevices.Read.All",
+    "DeviceManagementServiceConfig.Read.All",
+    "DeviceManagementRBAC.Read.All",
+    "DeviceManagementScripts.Read.All",
+    "Group.Read.All",
+    "GroupMember.Read.All",
+    "Application.Read.All",
+    "Policy.Read.All"
+)
+
+$connected = $false
+
+# Attempt 1: WAM (default in SDK v2.34+, works on host machines with cached account)
+Write-Host "  Attempting WAM authentication..." -ForegroundColor Cyan
+try {
+    Connect-MgGraph -Scopes $scopes -NoWelcome -ErrorAction Stop
+    $context = Get-MgContext
+    if ($context -and $context.Account) {
+        $connected = $true
+        Write-Host "  WAM auth succeeded." -ForegroundColor Green
+    }
+} catch {
+    Write-Host "  WAM auth failed: $($_.Exception.Message)" -ForegroundColor DarkYellow
+    Write-Host "  This is expected in Sandbox, RDP, or elevated sessions." -ForegroundColor DarkYellow
+}
+
+# Attempt 2: Device Code (works in Sandbox, RDP, containers, no cached account)
+if (-not $connected) {
+    Write-Host ""
+    Write-Host "  ============================================================" -ForegroundColor Cyan
+    Write-Host "  FALLING BACK TO DEVICE CODE AUTH"                              -ForegroundColor Cyan
+    Write-Host "  A code will appear below."                                     -ForegroundColor Cyan
+    Write-Host "  Open https://microsoft.com/devicelogin on your HOST machine"  -ForegroundColor Cyan
+    Write-Host "  and enter the code when prompted."                             -ForegroundColor Cyan
+    Write-Host "  ============================================================" -ForegroundColor Cyan
+    Write-Host ""
+
+    try {
+        Connect-MgGraph -Scopes $scopes -UseDeviceCode -NoWelcome -ErrorAction Stop
+        $context = Get-MgContext
+        if ($context -and $context.Account) {
+            $connected = $true
+            Write-Host "  Device code auth succeeded." -ForegroundColor Green
+        }
+    } catch {
+        Write-Error "  Device code auth also failed: $_"
+    }
+}
+
+if (-not $connected) {
+    Write-Error "Could not connect to Microsoft Graph. Exiting."
+    Stop-Transcript; return
+}
+
+Write-Host "  Connected as: $($context.Account)" -ForegroundColor Green
+Write-Host "  Tenant ID:    $($context.TenantId)" -ForegroundColor Green
+
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
+
+$script:GroupCache = @{}
+$script:GroupMemberCountCache = @{}
+
+function Get-CachedGroup {
+    param([string]$GroupId)
+    if (-not $GroupId -or $GroupId -eq "00000000-0000-0000-0000-000000000000") { return $null }
+    if (-not $script:GroupCache.ContainsKey($GroupId)) {
+        try {
+            $g = Get-MgGroup -GroupId $GroupId -Property "DisplayName,Id,MembershipRule,GroupTypes,SecurityEnabled" -ErrorAction Stop
+            $script:GroupCache[$GroupId] = $g
+        } catch {
+            $script:GroupCache[$GroupId] = $null
+        }
+    }
+    return $script:GroupCache[$GroupId]
+}
+
+function Get-CachedGroupMemberCount {
+    param([string]$GroupId)
+    if (-not $GroupId) { return -1 }
+    if (-not $script:GroupMemberCountCache.ContainsKey($GroupId)) {
+        try {
+            $members = Get-MgGroupMember -GroupId $GroupId -All
+            $script:GroupMemberCountCache[$GroupId] = @($members).Count
+        } catch {
+            $script:GroupMemberCountCache[$GroupId] = -1
+        }
+    }
+    return $script:GroupMemberCountCache[$GroupId]
+}
+
+function Safe-Date {
+    param($DateValue)
+    try { if ($DateValue) { return [datetime]$DateValue } } catch {}
+    return (Get-Date)
+}
+
+function Resolve-Assignment {
+    param(
+        [object]$Assignment,
+        [string]$PolicyType,
+        [string]$PolicyName,
+        [string]$PolicyId,
+        [datetime]$CreatedDate,
+        [datetime]$ModifiedDate
+    )
+
+    $targetType = $null
+    $groupId    = $null
+    $intent     = $null
+    $flags      = [System.Collections.Generic.List[string]]::new()
+
+    # Handle both SDK objects and raw Graph API responses
+    if ($Assignment.Target.AdditionalProperties) {
+        $targetType = $Assignment.Target.AdditionalProperties.'@odata.type'
+        $groupId    = $Assignment.Target.AdditionalProperties.groupId
+    } elseif ($Assignment.target) {
+        $targetType = $Assignment.target.'@odata.type'
+        $groupId    = $Assignment.target.groupId
+    }
+    if ($Assignment.Intent)  { $intent = $Assignment.Intent }
+    if ($Assignment.intent)  { $intent = $Assignment.intent }
+
+    $assignedTo = "Unknown"
+    $groupMemberCount = -1
+    $groupType = ""
+
+    switch -Wildcard ($targetType) {
+        "*allLicensedUsers*" {
+            $assignedTo = "ALL USERS"
+            $flags.Add("BROAD: Assigned to All Users")
+        }
+        "*allDevicesAssignmentTarget*" {
+            $assignedTo = "ALL DEVICES"
+            $flags.Add("BROAD: Assigned to All Devices")
+        }
+        "*exclusionGroupAssignmentTarget*" {
+            $group = Get-CachedGroup -GroupId $groupId
+            if ($null -eq $group) {
+                $assignedTo = "EXCLUSION: Deleted Group ($groupId)"
+                $flags.Add("ORPHAN: Exclusion group deleted")
+            } else {
+                $assignedTo = "EXCLUSION: $($group.DisplayName)"
+                $groupType = if ($group.MembershipRule) { "Dynamic" } else { "Assigned" }
+            }
+        }
+        "*groupAssignmentTarget*" {
+            $group = Get-CachedGroup -GroupId $groupId
+            if ($null -eq $group) {
+                $assignedTo = "DELETED GROUP ($groupId)"
+                $flags.Add("ORPHAN: Target group deleted or inaccessible")
+            } else {
+                $assignedTo = $group.DisplayName
+                $groupType = if ($group.MembershipRule) { "Dynamic" } else { "Assigned" }
+                $groupMemberCount = Get-CachedGroupMemberCount -GroupId $groupId
+                if ($groupMemberCount -eq 0) { $flags.Add("EMPTY: Group has 0 members") }
+            }
+        }
+        default { $assignedTo = $targetType ?? "No Assignment" }
+    }
+
+    $daysSinceModified = [math]::Max(0, ((Get-Date) - $ModifiedDate).Days)
+    if ($daysSinceModified -ge $StaleDaysThreshold) {
+        $flags.Add("STALE: Not modified in $daysSinceModified days")
+    }
+
+    [PSCustomObject]@{
+        PolicyType        = $PolicyType
+        PolicyName        = $PolicyName
+        PolicyId          = $PolicyId
+        AssignedTo        = $assignedTo
+        AssignmentIntent  = $intent ?? "N/A"
+        GroupId           = $groupId ?? ""
+        GroupType         = $groupType
+        GroupMemberCount  = if ($groupMemberCount -ge 0) { $groupMemberCount } else { "N/A" }
+        TargetODataType   = $targetType ?? ""
+        CreatedDate       = $CreatedDate
+        ModifiedDate      = $ModifiedDate
+        DaysSinceModified = $daysSinceModified
+        Flags             = ($flags -join " | ")
+        FlagCount         = $flags.Count
+    }
+}
+
+function Add-UnassignedRecord {
+    param(
+        [string]$PolicyType, [string]$PolicyName, [string]$PolicyId,
+        [datetime]$CreatedDate, [datetime]$ModifiedDate
+    )
+    $daysSinceModified = [math]::Max(0, ((Get-Date) - $ModifiedDate).Days)
+    $flags = [System.Collections.Generic.List[string]]::new()
+    $flags.Add("UNASSIGNED: No assignments")
+    if ($daysSinceModified -ge $StaleDaysThreshold) { $flags.Add("STALE: Not modified in $daysSinceModified days") }
+
+    [PSCustomObject]@{
+        PolicyType = $PolicyType; PolicyName = $PolicyName; PolicyId = $PolicyId
+        AssignedTo = "NONE (Unassigned)"; AssignmentIntent = "N/A"; GroupId = ""
+        GroupType = ""; GroupMemberCount = "N/A"; TargetODataType = ""
+        CreatedDate = $CreatedDate; ModifiedDate = $ModifiedDate
+        DaysSinceModified = $daysSinceModified
+        Flags = ($flags -join " | "); FlagCount = $flags.Count
+    }
+}
+
+# Reusable collector
+function Collect-GraphItems {
+    param(
+        [array]$Items, [string]$PolicyType,
+        [scriptblock]$GetAssignments, [scriptblock]$GetName, [scriptblock]$GetId,
+        [scriptblock]$GetCreated, [scriptblock]$GetModified,
+        [string]$ExtraFlag = ""
+    )
+    $i = 0
+    foreach ($item in $Items) {
+        $i++; SubStep -Status "Processing $PolicyType" -Current $i -Total $Items.Count
+        $name = & $GetName $item; $id = & $GetId $item
+        $created = Safe-Date (& $GetCreated $item); $modified = Safe-Date (& $GetModified $item)
+        try { $assignments = @(& $GetAssignments $item) } catch { $assignments = @() }
+
+        if ($assignments.Count -eq 0) {
+            $r = Add-UnassignedRecord -PolicyType $PolicyType -PolicyName $name -PolicyId $id -CreatedDate $created -ModifiedDate $modified
+            if ($ExtraFlag) { $r.Flags = ($r.Flags + " | " + $ExtraFlag).Trim(" | "); $r.FlagCount++ }
+            $script:allResults.Add($r)
+        } else {
+            foreach ($a in $assignments) {
+                $r = Resolve-Assignment -Assignment $a -PolicyType $PolicyType -PolicyName $name -PolicyId $id -CreatedDate $created -ModifiedDate $modified
+                if ($ExtraFlag) { $r.Flags = ($r.Flags + " | " + $ExtraFlag).Trim(" | "); $r.FlagCount++ }
+                $script:allResults.Add($r)
+            }
+        }
+    }
+    SubStepDone
+}
+
+# Process raw API items with assignments sub-URL
+function Collect-ApiItems {
+    param(
+        [array]$Items, [string]$PolicyType, [string]$AssignmentUrlTemplate,
+        [string]$NameProp = "displayName", [string]$ExtraFlag = ""
+    )
+    $i = 0
+    foreach ($item in $Items) {
+        $i++; SubStep -Status "Processing $PolicyType" -Current $i -Total $Items.Count
+        $name = $item.$NameProp; $id = $item.id
+        $created = Safe-Date $item.createdDateTime; $modified = Safe-Date ($item.lastModifiedDateTime ?? $item.createdDateTime)
+        $url = $AssignmentUrlTemplate -replace '\{id\}', $id
+        try { $assigns = @((Invoke-MgGraphRequest -Uri $url -Method GET).value) } catch { $assigns = @() }
+
+        if ($assigns.Count -eq 0) {
+            $r = Add-UnassignedRecord -PolicyType $PolicyType -PolicyName $name -PolicyId $id -CreatedDate $created -ModifiedDate $modified
+            if ($ExtraFlag) { $r.Flags = ($r.Flags + " | " + $ExtraFlag).Trim(" | "); $r.FlagCount++ }
+            $script:allResults.Add($r)
+        } else {
+            foreach ($a in $assigns) {
+                $r = Resolve-Assignment -Assignment $a -PolicyType $PolicyType -PolicyName $name -PolicyId $id -CreatedDate $created -ModifiedDate $modified
+                if ($ExtraFlag) { $r.Flags = ($r.Flags + " | " + $ExtraFlag).Trim(" | "); $r.FlagCount++ }
+                $script:allResults.Add($r)
+            }
+        }
+    }
+    SubStepDone
+}
+
+# Master collections
+$script:allResults = [System.Collections.Generic.List[PSCustomObject]]::new()
+$script:rawData = @{}
+
+# ============================================================================
+# STEP 3: Settings Catalog
+# ============================================================================
+Step "Collecting Settings Catalog policies"
+try {
+    $items = @((Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies?`$top=999" -Method GET).value)
+    $script:rawData["SettingsCatalog"] = $items
+    Write-Host "  Found $($items.Count)" -ForegroundColor Green
+    Collect-ApiItems -Items $items -PolicyType "Settings Catalog" -NameProp "name" `
+        -AssignmentUrlTemplate "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies/{id}/assignments"
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 4: Legacy Device Configuration
+# ============================================================================
+Step "Collecting Legacy Device Configuration profiles"
+try {
+    $items = @(Get-MgDeviceManagementDeviceConfiguration -All)
+    $script:rawData["DeviceConfigurations"] = $items
+    Write-Host "  Found $($items.Count)" -ForegroundColor Green
+    Collect-GraphItems -Items $items -PolicyType "Device Config (Legacy)" `
+        -GetAssignments { param($p) Get-MgDeviceManagementDeviceConfigurationAssignment -DeviceConfigurationId $p.Id } `
+        -GetName { param($p) $p.DisplayName } -GetId { param($p) $p.Id } `
+        -GetCreated { param($p) $p.CreatedDateTime } -GetModified { param($p) $p.LastModifiedDateTime } `
+        -ExtraFlag "LEGACY: Consider migrating to Settings Catalog"
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 5: Compliance Policies
+# ============================================================================
+Step "Collecting Compliance policies"
+try {
+    $items = @(Get-MgDeviceManagementDeviceCompliancePolicy -All)
+    $script:rawData["CompliancePolicies"] = $items
+    Write-Host "  Found $($items.Count)" -ForegroundColor Green
+    $i = 0
+    foreach ($policy in $items) {
+        $i++; SubStep -Status "Processing Compliance" -Current $i -Total $items.Count
+        $assignments = @(Get-MgDeviceManagementDeviceCompliancePolicyAssignment -DeviceCompliancePolicyId $policy.Id)
+        $compFlag = ""
+        try {
+            $actions = Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceCompliancePolicies/$($policy.Id)/scheduledActionsForRule" -Method GET
+            if (-not $actions.value -or $actions.value.Count -eq 0) { $compFlag = "COMPLIANCE: No noncompliance actions" }
+        } catch { $compFlag = "COMPLIANCE: Could not verify noncompliance actions" }
+
+        $created = Safe-Date $policy.CreatedDateTime; $modified = Safe-Date $policy.LastModifiedDateTime
+        if ($assignments.Count -eq 0) {
+            $r = Add-UnassignedRecord -PolicyType "Compliance Policy" -PolicyName $policy.DisplayName -PolicyId $policy.Id -CreatedDate $created -ModifiedDate $modified
+            if ($compFlag) { $r.Flags = ($r.Flags + " | " + $compFlag).Trim(" | "); $r.FlagCount++ }
+            $script:allResults.Add($r)
+        } else {
+            foreach ($a in $assignments) {
+                $r = Resolve-Assignment -Assignment $a -PolicyType "Compliance Policy" -PolicyName $policy.DisplayName -PolicyId $policy.Id -CreatedDate $created -ModifiedDate $modified
+                if ($compFlag) { $r.Flags = ($r.Flags + " | " + $compFlag).Trim(" | "); $r.FlagCount++ }
+                $script:allResults.Add($r)
+            }
+        }
+    }
+    SubStepDone
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 6: Applications
+# ============================================================================
+Step "Collecting Applications"
+try {
+    $items = @(Get-MgDeviceAppManagementMobileApp -All)
+    $script:rawData["Applications"] = $items
+    Write-Host "  Found $($items.Count)" -ForegroundColor Green
+    $i = 0
+    foreach ($app in $items) {
+        $i++; SubStep -Status "Processing Apps" -Current $i -Total $items.Count
+        if (-not $app.DisplayName) { continue }
+        try { $assignments = @(Get-MgDeviceAppManagementMobileAppAssignment -MobileAppId $app.Id) } catch { continue }
+        $appType = $app.AdditionalProperties.'@odata.type' ?? "Unknown"
+        $created = Safe-Date $app.CreatedDateTime; $modified = Safe-Date ($app.LastModifiedDateTime ?? $app.CreatedDateTime)
+        if ($assignments.Count -eq 0) {
+            $script:allResults.Add((Add-UnassignedRecord -PolicyType "App ($appType)" -PolicyName $app.DisplayName -PolicyId $app.Id -CreatedDate $created -ModifiedDate $modified))
+        } else {
+            foreach ($a in $assignments) {
+                $r = Resolve-Assignment -Assignment $a -PolicyType "App ($appType)" -PolicyName $app.DisplayName -PolicyId $app.Id -CreatedDate $created -ModifiedDate $modified
+                if ($a.Intent -eq "available" -and $r.AssignedTo -eq "ALL USERS") {
+                    $r.Flags = ($r.Flags + " | OVERPROVISION: App available to All Users").Trim(" | "); $r.FlagCount++
+                }
+                $script:allResults.Add($r)
+            }
+        }
+    }
+    SubStepDone
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 7: App Protection (MAM)
+# ============================================================================
+Step "Collecting App Protection policies (iOS/Android)"
+try {
+    foreach ($platform in @(@{Name="iOS";Endpoint="iosManagedAppProtections"},@{Name="Android";Endpoint="androidManagedAppProtections"})) {
+        $policies = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceAppManagement/$($platform.Endpoint)" -Method GET).value
+        $script:rawData["$($platform.Name)AppProtection"] = $policies
+        Write-Host "  $($platform.Name): $($policies.Count)" -ForegroundColor Green
+        $i = 0
+        foreach ($p in $policies) {
+            $i++; SubStep -Status "Processing $($platform.Name) MAM" -Current $i -Total $policies.Count
+            $detail = Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceAppManagement/$($platform.Endpoint)('$($p.id)')?`$expand=assignments" -Method GET
+            $created = Safe-Date $p.createdDateTime; $modified = Safe-Date $p.lastModifiedDateTime
+            $assigns = @($detail.assignments)
+            if ($assigns.Count -eq 0) {
+                $script:allResults.Add((Add-UnassignedRecord -PolicyType "App Protection ($($platform.Name))" -PolicyName $p.displayName -PolicyId $p.id -CreatedDate $created -ModifiedDate $modified))
+            } else {
+                foreach ($a in $assigns) { $script:allResults.Add((Resolve-Assignment -Assignment $a -PolicyType "App Protection ($($platform.Name))" -PolicyName $p.displayName -PolicyId $p.id -CreatedDate $created -ModifiedDate $modified)) }
+            }
+        }
+    }
+    SubStepDone
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 8: App Configuration
+# ============================================================================
+Step "Collecting App Configuration policies"
+try {
+    $items = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceAppManagement/mobileAppConfigurations" -Method GET).value
+    $script:rawData["AppConfigurations"] = $items
+    Write-Host "  Found $(@($items).Count)" -ForegroundColor Green
+    Collect-ApiItems -Items @($items) -PolicyType "App Configuration" -AssignmentUrlTemplate "https://graph.microsoft.com/v1.0/deviceAppManagement/mobileAppConfigurations/{id}/assignments"
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 9: Endpoint Security
+# ============================================================================
+Step "Collecting Endpoint Security policies"
+try {
+    $items = @((Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/intents?`$top=999" -Method GET).value)
+    $script:rawData["EndpointSecurity"] = $items
+    Write-Host "  Found $($items.Count)" -ForegroundColor Green
+    Collect-ApiItems -Items $items -PolicyType "Endpoint Security" `
+        -AssignmentUrlTemplate "https://graph.microsoft.com/beta/deviceManagement/intents/{id}/assignments"
+} catch { Write-Warning "  Error: $_" }
+
+try {
+    $baselines = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/templates?`$filter=templateType eq 'securityBaseline'" -Method GET).value
+    $script:rawData["SecurityBaselineTemplates"] = $baselines
+    Write-Host "  Security Baseline templates: $($baselines.Count)" -ForegroundColor Green
+} catch { <# #> }
+
+# ============================================================================
+# STEP 10: Enrollment + Autopilot
+# ============================================================================
+Step "Collecting Enrollment Configurations & Autopilot"
+try {
+    $enrollConfigs = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceManagement/deviceEnrollmentConfigurations" -Method GET).value
+    $script:rawData["EnrollmentConfigurations"] = $enrollConfigs
+    Write-Host "  Enrollment configs: $(@($enrollConfigs).Count)" -ForegroundColor Green
+    $i = 0
+    foreach ($config in $enrollConfigs) {
+        $i++; SubStep -Status "Processing Enrollment" -Current $i -Total @($enrollConfigs).Count
+        $ft = switch -Wildcard ($config.'@odata.type' ?? "") {
+            "*enrollmentStatusPage*"      { "ESP" }
+            "*platformRestrictions*"      { "Enrollment Restriction (Platform)" }
+            "*limit*"                     { "Enrollment Limit" }
+            "*windowsHelloForBusiness*"   { "Windows Hello for Business" }
+            "*singlePlatformRestriction*" { "Enrollment Restriction (Single)" }
+            default                       { "Enrollment Config" }
+        }
+        $assigns = @((Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceManagement/deviceEnrollmentConfigurations/$($config.id)/assignments" -Method GET).value)
+        $created = Safe-Date $config.createdDateTime; $modified = Safe-Date $config.lastModifiedDateTime
+        if ($assigns.Count -eq 0) {
+            $script:allResults.Add((Add-UnassignedRecord -PolicyType $ft -PolicyName $config.displayName -PolicyId $config.id -CreatedDate $created -ModifiedDate $modified))
+        } else {
+            foreach ($a in $assigns) { $script:allResults.Add((Resolve-Assignment -Assignment $a -PolicyType $ft -PolicyName $config.displayName -PolicyId $config.id -CreatedDate $created -ModifiedDate $modified)) }
+        }
+    }
+
+    $autopilot = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/windowsAutopilotDeploymentProfiles" -Method GET).value
+    $script:rawData["AutopilotProfiles"] = $autopilot
+    Write-Host "  Autopilot profiles: $(@($autopilot).Count)" -ForegroundColor Green
+    foreach ($p in $autopilot) {
+        $assigns = @((Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/windowsAutopilotDeploymentProfiles/$($p.id)/assignments" -Method GET).value)
+        $created = Safe-Date $p.createdDateTime; $modified = Safe-Date $p.lastModifiedDateTime
+        if ($assigns.Count -eq 0) {
+            $script:allResults.Add((Add-UnassignedRecord -PolicyType "Autopilot Profile" -PolicyName $p.displayName -PolicyId $p.id -CreatedDate $created -ModifiedDate $modified))
+        } else {
+            foreach ($a in $assigns) {
+                $r = Resolve-Assignment -Assignment $a -PolicyType "Autopilot Profile" -PolicyName $p.displayName -PolicyId $p.id -CreatedDate $created -ModifiedDate $modified
+                if ($r.AssignedTo -eq "ALL DEVICES") { $r.Flags = ($r.Flags + " | AUTOPILOT: Should target device groups").Trim(" | "); $r.FlagCount++ }
+                $script:allResults.Add($r)
+            }
+        }
+    }
+    SubStepDone
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 11: Scripts (PS, Remediation, Shell)
+# ============================================================================
+Step "Collecting Scripts"
+
+# PowerShell Scripts (beta, confirmed active April 2026)
+try {
+    $psScripts = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceManagementScripts" -Method GET).value
+    $script:rawData["PowerShellScripts"] = $psScripts
+    Write-Host "  PowerShell scripts: $(@($psScripts).Count)" -ForegroundColor Green
+    $i = 0
+    foreach ($s in $psScripts) {
+        $i++; SubStep -Status "Processing PS Scripts" -Current $i -Total @($psScripts).Count
+        $assigns = @((Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceManagementScripts/$($s.id)/assignments" -Method GET).value)
+        $created = Safe-Date $s.createdDateTime; $modified = Safe-Date $s.lastModifiedDateTime
+        if ($assigns.Count -eq 0) {
+            $script:allResults.Add((Add-UnassignedRecord -PolicyType "PowerShell Script" -PolicyName $s.displayName -PolicyId $s.id -CreatedDate $created -ModifiedDate $modified))
+        } else {
+            foreach ($a in $assigns) {
+                $r = Resolve-Assignment -Assignment $a -PolicyType "PowerShell Script" -PolicyName $s.displayName -PolicyId $s.id -CreatedDate $created -ModifiedDate $modified
+                if ($r.AssignedTo -in @("ALL USERS","ALL DEVICES")) { $r.Flags = ($r.Flags + " | SCRIPT: Should not target All Users/Devices").Trim(" | "); $r.FlagCount++ }
+                $script:allResults.Add($r)
+            }
+        }
+    }
+    SubStepDone
+} catch { Write-Warning "  PS Scripts error: $_" }
+
+# Proactive Remediations (beta, confirmed active April 2026)
+try {
+    $health = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceHealthScripts" -Method GET).value
+    $custom = @($health | Where-Object { $_.isGlobalScript -ne $true })
+    $script:rawData["ProactiveRemediations"] = $custom
+    Write-Host "  Proactive Remediations: $($custom.Count)" -ForegroundColor Green
+    Collect-ApiItems -Items $custom -PolicyType "Proactive Remediation" -AssignmentUrlTemplate "https://graph.microsoft.com/beta/deviceManagement/deviceHealthScripts/{id}/assignments"
+} catch { Write-Warning "  Remediations not accessible: $_" }
+
+# macOS Shell Scripts (beta)
+try {
+    $shells = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceShellScripts" -Method GET).value
+    $script:rawData["ShellScripts"] = $shells
+    if (@($shells).Count -gt 0) { Write-Host "  macOS Shell scripts: $(@($shells).Count)" -ForegroundColor Green }
+} catch { <# no macOS #> }
+
+# ============================================================================
+# STEP 12: ADMX / Group Policy
+# ============================================================================
+Step "Collecting ADMX profiles"
+try {
+    $items = @((Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/groupPolicyConfigurations?`$top=999" -Method GET).value)
+    $script:rawData["ADMXProfiles"] = $items
+    Write-Host "  Found $($items.Count)" -ForegroundColor Green
+    Collect-ApiItems -Items $items -PolicyType "ADMX Profile" `
+        -AssignmentUrlTemplate "https://graph.microsoft.com/beta/deviceManagement/groupPolicyConfigurations/{id}/assignments"
+} catch { Write-Warning "  Error: $_" }
+
+# ============================================================================
+# STEP 13: Remaining items
+# ============================================================================
+Step "Collecting remaining items (T&C, Categories, Roles, Certs, Updates)"
+
+# Terms & Conditions
+try {
+    $tc = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceManagement/termsAndConditions" -Method GET).value
+    $script:rawData["TermsAndConditions"] = $tc
+    Write-Host "  Terms & Conditions: $(@($tc).Count)" -ForegroundColor Green
+    Collect-ApiItems -Items @($tc) -PolicyType "Terms & Conditions" -AssignmentUrlTemplate "https://graph.microsoft.com/v1.0/deviceManagement/termsAndConditions/{id}/assignments"
+} catch { <# #> }
+
+# Device Categories
+try { $cats = @(Get-MgDeviceManagementDeviceCategory -All); $script:rawData["DeviceCategories"] = $cats; Write-Host "  Device Categories: $($cats.Count)" -ForegroundColor Green } catch { <# #> }
+
+# Exchange Connector
+try { $exc = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceManagement/exchangeConnectors" -Method GET).value; $script:rawData["ExchangeConnectors"] = $exc; Write-Host "  Exchange Connectors: $(@($exc).Count)" -ForegroundColor Green } catch { <# #> }
+
+# Apple Push Cert
+try {
+    $apc = Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceManagement/applePushNotificationCertificate" -Method GET
+    $script:rawData["ApplePushCertificate"] = $apc
+    if ($apc.expirationDateTime) {
+        $dl = ([datetime]$apc.expirationDateTime - (Get-Date)).Days
+        Write-Host "  Apple Push Cert: expires in $dl days" -ForegroundColor $(if ($dl -lt 30){"Red"}elseif($dl -lt 90){"DarkYellow"}else{"Green"})
+    }
+} catch { <# #> }
+
+# VPP Tokens
+try { $vpp = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceAppManagement/vppTokens" -Method GET).value; $script:rawData["VPPTokens"] = $vpp; Write-Host "  VPP Tokens: $(@($vpp).Count)" -ForegroundColor Green } catch { <# #> }
+
+# Custom Roles
+try {
+    $roles = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/v1.0/deviceManagement/roleDefinitions" -Method GET).value
+    $cr = @($roles | Where-Object { $_.isBuiltIn -eq $false }); $script:rawData["CustomRoles"] = $cr
+    Write-Host "  Custom Roles: $($cr.Count)" -ForegroundColor Green
+} catch { <# #> }
+
+# Windows Updates (beta)
+try { $ur = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations?`$filter=isof('microsoft.graph.windowsUpdateForBusinessConfiguration')" -Method GET).value; $script:rawData["UpdateRings"] = $ur; Write-Host "  Update Rings: $(@($ur).Count)" -ForegroundColor Green } catch { <# #> }
+try { $fu = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/windowsFeatureUpdateProfiles" -Method GET).value; $script:rawData["FeatureUpdates"] = $fu; Write-Host "  Feature Updates: $(@($fu).Count)" -ForegroundColor Green } catch { <# #> }
+try { $du = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/windowsDriverUpdateProfiles" -Method GET).value; $script:rawData["DriverUpdates"] = $du; Write-Host "  Driver Updates: $(@($du).Count)" -ForegroundColor Green } catch { <# #> }
+
+# Filters + Scope Tags
+try { $af = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/assignmentFilters" -Method GET).value; $script:rawData["AssignmentFilters"] = $af; Write-Host "  Assignment Filters: $(@($af).Count)" -ForegroundColor Green } catch { <# #> }
+try { $st = (Invoke-MgGraphRequest -Uri "https://graph.microsoft.com/beta/deviceManagement/roleScopeTags" -Method GET).value; $script:rawData["ScopeTags"] = $st; Write-Host "  Scope Tags: $(@($st).Count)" -ForegroundColor Green } catch { <# #> }
+
+# ============================================================================
+# STEP 14: Bad Practice Analysis
+# ============================================================================
+Step "Running bad practice analysis"
+
+# Duplicate names in same category
+$grouped = $script:allResults | Group-Object PolicyName | Where-Object { $_.Count -gt 1 -and $_.Name }
+foreach ($grp in $grouped) {
+    $byType = $grp.Group | Group-Object PolicyType | Where-Object { ($_.Group | Select-Object -Unique PolicyId).Count -gt 1 }
+    if ($byType) {
+        foreach ($r in $script:allResults) {
+            if ($r.PolicyName -eq $grp.Name -and $r.PolicyType -in $byType.Name -and $r.Flags -notlike "*DUPLICATE*") {
+                $r.Flags = ($r.Flags + " | DUPLICATE: Same name in same category").Trim(" | "); $r.FlagCount++
+            }
+        }
+    }
+}
+
+# Broad assignments with no exclusion group
+$broads = $script:allResults | Where-Object { $_.AssignedTo -in @("ALL USERS","ALL DEVICES") }
+$exclByPolicy = $script:allResults | Where-Object { $_.AssignedTo -like "EXCLUSION:*" } | Group-Object PolicyId
+foreach ($b in $broads) {
+    if (-not ($exclByPolicy | Where-Object { $_.Name -eq $b.PolicyId }) -and $b.Flags -notlike "*NO_EXCLUSION*") {
+        $b.Flags = ($b.Flags + " | NO_EXCLUSION: No exclusion group on broad assignment").Trim(" | "); $b.FlagCount++
+    }
+}
+
+Write-Host "  Analysis complete." -ForegroundColor Green
+
+# ============================================================================
+# SUMMARY
+# ============================================================================
+
+$totalPolicies = ($script:allResults | Select-Object -Unique PolicyId).Count
+$totalFlagged  = ($script:allResults | Where-Object { $_.FlagCount -gt 0 } | Select-Object -Unique PolicyId).Count
+
+$flagBreakdown = [ordered]@{
+    "All Users Assignments"       = @($script:allResults | Where-Object { $_.AssignedTo -eq "ALL USERS" }).Count
+    "All Devices Assignments"     = @($script:allResults | Where-Object { $_.AssignedTo -eq "ALL DEVICES" }).Count
+    "Orphaned/Deleted Groups"     = @($script:allResults | Where-Object { $_.Flags -like "*ORPHAN*" }).Count
+    "Empty Groups (0 members)"    = @($script:allResults | Where-Object { $_.Flags -like "*EMPTY*" }).Count
+    "Unassigned Policies"         = @($script:allResults | Where-Object { $_.Flags -like "*UNASSIGNED*" } | Select-Object -Unique PolicyId).Count
+    "Stale (${StaleDaysThreshold}+ days)"  = @($script:allResults | Where-Object { $_.Flags -like "*STALE*" } | Select-Object -Unique PolicyId).Count
+    "Legacy Profiles"             = @($script:allResults | Where-Object { $_.Flags -like "*LEGACY*" } | Select-Object -Unique PolicyId).Count
+    "Missing Exclusion Groups"    = @($script:allResults | Where-Object { $_.Flags -like "*NO_EXCLUSION*" }).Count
+    "Duplicate Names"             = @($script:allResults | Where-Object { $_.Flags -like "*DUPLICATE*" } | Select-Object -Unique PolicyId).Count
+    "Compliance Gaps"             = @($script:allResults | Where-Object { $_.Flags -like "*COMPLIANCE*" } | Select-Object -Unique PolicyId).Count
+    "Over-provisioned Apps"       = @($script:allResults | Where-Object { $_.Flags -like "*OVERPROVISION*" }).Count
+    "Scripts Broadly Targeted"    = @($script:allResults | Where-Object { $_.Flags -like "*SCRIPT*" }).Count
+}
+
+Write-Host "`n============================================" -ForegroundColor Cyan
+Write-Host "  AUDIT SUMMARY" -ForegroundColor Cyan
+Write-Host "============================================" -ForegroundColor Cyan
+Write-Host "  Total unique items:   $totalPolicies"
+Write-Host "  Total flagged:        $totalFlagged" -ForegroundColor $(if ($totalFlagged -gt 0) {"Yellow"} else {"Green"})
+Write-Host ""
+foreach ($key in $flagBreakdown.Keys) {
+    $v = $flagBreakdown[$key]
+    Write-Host "  $($key.PadRight(35)) $v" -ForegroundColor $(if ($v -gt 0) {"Yellow"} else {"Green"})
+}
+
+# ============================================================================
+# STEP 15: OUTPUT
+# ============================================================================
+Step "Generating output files"
+
+# JSON
+Write-Host "  Writing JSON..." -ForegroundColor DarkGray
+@{
+    AuditDate = (Get-Date -Format "yyyy-MM-dd HH:mm:ss"); TenantId = $context.TenantId
+    AuditedBy = $context.Account; Summary = $flagBreakdown
+    TotalPolicies = $totalPolicies; TotalFlagged = $totalFlagged
+    Results = @($script:allResults); RawData = $script:rawData
+} | ConvertTo-Json -Depth 20 | Out-File "$OutputPath\IntuneAudit.json" -Encoding UTF8
+Write-Host "  -> $OutputPath\IntuneAudit.json" -ForegroundColor Green
+
+# EXCEL
+if (-not $SkipExcelOutput) {
+    Write-Host "  Writing Excel..." -ForegroundColor DarkGray
+    $xl = "$OutputPath\IntuneAudit.xlsx"
+    $script:allResults | Sort-Object FlagCount -Descending | Export-Excel -Path $xl -WorksheetName "All Assignments" -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium6
+    $fl = @($script:allResults | Where-Object { $_.FlagCount -gt 0 } | Sort-Object FlagCount -Descending)
+    if ($fl.Count -gt 0) { $fl | Export-Excel -Path $xl -WorksheetName "Flagged Items" -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium4 -Append }
+    $script:allResults | Group-Object PolicyType | ForEach-Object {
+        [PSCustomObject]@{ PolicyType=$_.Name; Total=($_.Group|Select-Object -Unique PolicyId).Count; Flagged=@($_.Group|Where-Object{$_.FlagCount -gt 0}).Count; AllUsers=@($_.Group|Where-Object{$_.AssignedTo -eq "ALL USERS"}).Count; AllDevices=@($_.Group|Where-Object{$_.AssignedTo -eq "ALL DEVICES"}).Count; Unassigned=@($_.Group|Where-Object{$_.Flags -like "*UNASSIGNED*"}).Count }
+    } | Sort-Object Flagged -Descending | Export-Excel -Path $xl -WorksheetName "Summary by Type" -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium2 -Append
+    $flagBreakdown.GetEnumerator() | ForEach-Object { [PSCustomObject]@{Category=$_.Key;Count=$_.Value} } | Export-Excel -Path $xl -WorksheetName "Flag Summary" -AutoSize -BoldTopRow -TableStyle Medium1 -Append
+
+    # Group usage sheet
+    $script:allResults | Where-Object { $_.GroupId -and $_.AssignedTo -notlike "EXCLUSION:*" -and $_.AssignedTo -notin @("ALL USERS","ALL DEVICES","NONE (Unassigned)") } |
+        Group-Object GroupId | ForEach-Object {
+            $g = Get-CachedGroup -GroupId $_.Name
+            [PSCustomObject]@{ GroupName=$g.DisplayName ?? "Unknown"; GroupId=$_.Name; Type=if($g.MembershipRule){"Dynamic"}else{"Assigned"}; Members=$script:GroupMemberCountCache[$_.Name] ?? "?"; UsedIn=($_.Group|Select-Object -Unique PolicyId).Count; PolicyTypes=(($_.Group|Select-Object -Unique PolicyType).PolicyType -join ", ") }
+        } | Sort-Object UsedIn -Descending | Export-Excel -Path $xl -WorksheetName "Group Usage" -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium3 -Append
+    Write-Host "  -> $xl" -ForegroundColor Green
+}
+
+# MARKDOWN
+if (-not $SkipWordOutput) {
+    Write-Host "  Writing Markdown..." -ForegroundColor DarkGray
+    $broadList = $script:allResults | Where-Object { $_.AssignedTo -in @("ALL USERS","ALL DEVICES") }
+    $orphanList = $script:allResults | Where-Object { $_.Flags -like "*ORPHAN*" }
+    $unList = $script:allResults | Where-Object { $_.Flags -like "*UNASSIGNED*" } | Select-Object -Unique PolicyId,PolicyType,PolicyName
+
+    @"
+# Intune Tenant Audit Report
+**Generated:** $(Get-Date -Format "yyyy-MM-dd HH:mm") | **Tenant:** $($context.TenantId) | **By:** $($context.Account)
+
+## Summary: $totalPolicies items scanned, $totalFlagged flagged
+
+| Category | Count |
+|----------|------:|
+$($flagBreakdown.GetEnumerator() | ForEach-Object { "| $($_.Key) | $($_.Value) |" } | Out-String)
+## All Users / All Devices Assignments
+$(if($broadList.Count -eq 0){"_None._"}else{($broadList|ForEach-Object{"- **$($_.PolicyType)**: $($_.PolicyName) -> $($_.AssignedTo)"})-join "`n"})
+
+## Orphaned Groups
+$(if($orphanList.Count -eq 0){"_None._"}else{($orphanList|ForEach-Object{"- **$($_.PolicyType)**: $($_.PolicyName) -> $($_.AssignedTo)"})-join "`n"})
+
+## Unassigned Policies
+$(if(@($unList).Count -eq 0){"_None._"}else{($unList|ForEach-Object{"- **$($_.PolicyType)**: $($_.PolicyName)"})-join "`n"})
+
+## Recommendations
+1. Replace All Users/All Devices with scoped security groups
+2. Remove assignments to deleted groups
+3. Delete/archive unassigned policies
+4. Migrate legacy profiles to Settings Catalog
+5. Add exclusion groups to broad assignments
+6. Configure noncompliance actions on all compliance policies
+7. Scope scripts to specific device groups
+8. Standardize naming conventions
+
+## Manual Review Required
+- CA + Compliance grant control pairing
+- Conflicting settings across overlapping policies
+- Scope Tag / RBAC alignment
+- Partner/MTD connector health
+- Certificate connector + SCEP/PKCS expiry
+- Endpoint Analytics scores
+- Autopatch ring config
+- SCCM co-management workload sliders
+
+*Invoke-IntuneAudit.ps1 v2.2*
+"@ | Out-File "$OutputPath\IntuneAudit-Summary.md" -Encoding UTF8
+    Write-Host "  -> $OutputPath\IntuneAudit-Summary.md" -ForegroundColor Green
+    if (Get-Command pandoc -ErrorAction SilentlyContinue) {
+        pandoc "$OutputPath\IntuneAudit-Summary.md" -o "$OutputPath\IntuneAudit-Summary.docx" --from markdown --to docx 2>$null
+        if (Test-Path "$OutputPath\IntuneAudit-Summary.docx") { Write-Host "  -> $OutputPath\IntuneAudit-Summary.docx" -ForegroundColor Green }
+    } else { Write-Host "  (pandoc not found, .md only)" -ForegroundColor DarkYellow }
+}
+
+# DONE
+Write-Progress -Activity "Intune Tenant Audit" -Completed
+Write-Host "`n============================================" -ForegroundColor Cyan
+Write-Host "  AUDIT COMPLETE" -ForegroundColor Green
+Write-Host "============================================" -ForegroundColor Cyan
+Write-Host "  Output: $OutputPath"
+Get-ChildItem $OutputPath | ForEach-Object { Write-Host "    $($_.Name) ($([math]::Round($_.Length/1KB,1)) KB)" }
+Write-Host ""
+
+Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
+Stop-Transcript
